@@ -5,7 +5,6 @@
     build created in D:\SteamLibrary\steamapps\common\Red Dead Redemption 2
 */
 
-#include "global.h"
 #include "script.h"
 #include "keyboard.h"
 #include <string>
@@ -17,12 +16,49 @@
 #include <filesystem> // For std::filesystem::path (C++17 or later)
 #include <set>
 #include <unordered_map>
+#include <cstdint>
+#include <algorithm>
+#include <windows.h>
+#include "..\\inc\\types.h"
+#include "..\\inc\\nativeCaller.h"
 #include "json.hpp"
 
 // Struct to hold achievement data
 struct AchievementData {
     int id;
     std::string name;
+};
+
+static uint32_t Joaat(const char* key) {
+    uint32_t hash = 0;
+    while (*key) {
+        char c = *key++;
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+        hash += static_cast<uint8_t>(c);
+        hash += (hash << 10);
+        hash ^= (hash >> 6);
+    }
+    hash += (hash << 3);
+    hash ^= (hash >> 11);
+    hash += (hash << 15);
+    return hash;
+}
+
+static inline BOOL ChalAchievementIsComplete(Hash categoryHash, Hash achievementHash) {
+    return invoke<BOOL>(0x77B97A827739D434, categoryHash, achievementHash);
+}
+
+static inline void DisplayObjectiveUI(const char* text) {
+    invoke<Void>(0xFA233F8FE190514C, text); // _UILOG_SET_CACHED_OBJECTIVE
+    invoke<Void>(0xE9990552DEC71600);       // _UILOG_PRINT_CACHED_OBJECTIVE
+    invoke<Void>(0xA3108D6981A5CADB);       // _UILOG_CLEAR_HAS_DISPLAYED_CACHED_OBJECTIVE
+    invoke<Void>(0xDFF0D417277B41F8);       // _UILOG_CLEAR_CACHED_OBJECTIVE
+}
+
+struct AchievementEntry {
+    std::string code;
+    std::string name;
+    uint32_t codeHash;
 };
 
 // Achievement mappings
@@ -86,9 +122,16 @@ void LogToFile(const std::string& text) {
     if (logFile) logFile << text << std::endl;
 }
 
+bool g_verboseLog = false;
+
+void LogVerbose(const std::string& text) {
+    if (!g_verboseLog) return;
+    LogToFile(text);
+}
+
 // Get the AppData/Roaming path
 std::string GetAppDataRoamingPath() {
-    LogToFile("Entered GetAppDataRoamingPath");
+    LogVerbose("Entered GetAppDataRoamingPath");
 #ifdef _WIN32
     char* appDataPath = nullptr;
     size_t len;
@@ -117,10 +160,13 @@ using json = nlohmann::json;
 
 // Store unlocked achievements to avoid writing them multiple times
 std::set<std::string> unlockedAchievements; // Now stores achievement names
+std::vector<AchievementEntry> allAchievements;
+std::vector<AchievementEntry> pendingAchievements;
+bool g_lastAchievementsFileExists = false;
 
 // Ensure the directory exists
 void EnsureDirectoryExists(const std::string& path) {
-    LogToFile("Entered directory check");
+    LogVerbose("Entered directory check");
     std::filesystem::path dirPath(path);
     if (!std::filesystem::exists(dirPath)) {
         std::filesystem::create_directories(dirPath);
@@ -132,7 +178,7 @@ json LoadAchievements() {
     EnsureDirectoryExists(achievementDir); // Ensure directory exists
     std::ifstream inFile(achievementFileName);
     if (!inFile.is_open() || inFile.peek() == std::ifstream::traits_type::eof()) {
-        LogToFile("Failed to open or read achievements file. Returning empty JSON.");
+        LogVerbose("Failed to open or read achievements file. Returning empty JSON.");
         return json{};
     }
     try {
@@ -170,13 +216,45 @@ bool IsAchievementWritten(const json& j, const std::string& achievementName) {
     return j.contains(achievementName); // JSON key is the achievement name
 }
 
+void BuildAchievementCache() {
+    allAchievements.clear();
+    allAchievements.reserve(achievementMappings.size());
+    for (const auto& pair : achievementMappings) {
+        AchievementEntry entry;
+        entry.code = pair.first;
+        entry.name = pair.second.name;
+        entry.codeHash = Joaat(pair.first.c_str());
+        allAchievements.push_back(std::move(entry));
+    }
+}
+
+void InitializeAchievementState() {
+    json achievements = LoadAchievements();
+
+    unlockedAchievements.clear();
+    pendingAchievements.clear();
+
+    if (achievements.is_object()) {
+        for (auto it = achievements.begin(); it != achievements.end(); ++it) {
+            unlockedAchievements.insert(it.key());
+        }
+    }
+
+    pendingAchievements.reserve(allAchievements.size());
+    for (const auto& entry : allAchievements) {
+        if (unlockedAchievements.find(entry.name) == unlockedAchievements.end()) {
+            pendingAchievements.push_back(entry);
+        }
+    }
+}
+
 // Write an achievement to the JSON file
 void WriteAchievementToFile(const std::string& achievementName) {
     json achievements = LoadAchievements();
 
     // Check if the achievement is already written
     if (IsAchievementWritten(achievements, achievementName)) {
-        LogToFile("Achievement " + achievementName + " already written.");
+        LogVerbose("Achievement " + achievementName + " already written.");
         return;
     }
 
@@ -193,39 +271,34 @@ void WriteAchievementToFile(const std::string& achievementName) {
 
 // Monitor achievements
 void MonitorAchievements() {
-    LogToFile("Entered MonitorAchievements.");
+    LogVerbose("Entered MonitorAchievements.");
     int achievementsPassedCounter = 0; // Counter for newly passed achievements
 
     try {
-        for (const auto& pair : achievementMappings) {
-            LogToFile("Entered for loop");
+        if (pendingAchievements.empty()) {
+            return;
+        }
 
-            // Access the AchievementData struct
-            const AchievementData& achievement = pair.second;
+        uint32_t param1 = Joaat("SP_ACHIEVEMENTS");
 
-            // Log achievement details
-            LogToFile("Achievement ID: " + std::to_string(achievement.id));
-            LogToFile("Achievement Code: " + pair.first); // The code is the key
-            LogToFile("Achievement Name: " + achievement.name);
+        for (size_t i = 0; i < pendingAchievements.size(); ) {
+            const AchievementEntry& achievement = pendingAchievements[i];
 
-            // Compute hashes
-            uint32_t param1 = joaat("SP_ACHIEVEMENTS");
-            uint32_t param2 = joaat(pair.first.c_str()); // Use the code (key) for hashing
+            if (ChalAchievementIsComplete(param1, achievement.codeHash)) {
+                WriteAchievementToFile(achievement.name);
+                achievementsPassedCounter++;
 
-            LogToFile("Got hash for SP_ACHIEVEMENTS: " + std::to_string(param1));
-            LogToFile("Got hash for " + pair.first + ": " + std::to_string(param2));
-            LogToFile("Conversions done");
-
-            // Check if the achievement is complete
-            if (STATS::CHAL_ACHIEVEMENT_IS_COMPLETE(param1, param2)) {
-                LogToFile("Achievement " + pair.first + " PASS DETECTED.");
-                WriteAchievementToFile(achievement.name); // Pass the achievement name
-                achievementsPassedCounter++; // Increment the counter
+                pendingAchievements[i] = pendingAchievements.back();
+                pendingAchievements.pop_back();
+                continue;
             }
+            ++i;
         }
         // Display the total number of achievements passed
         if (achievementsPassedCounter > 0) {
-            DisplayObjective((std::to_string(achievementsPassedCounter) + " Achievements Passed!").c_str());
+            std::string msg = std::to_string(achievementsPassedCounter) + " Achievements Passed!";
+            DisplayObjectiveUI(msg.c_str());
+            LogToFile(std::to_string(achievementsPassedCounter) + " achievements passed.");
         }
     }
     catch (const std::exception& e) {
@@ -236,12 +309,31 @@ void MonitorAchievements() {
 // Main script loop
 void ScriptMain() {
     EnsureDirectoryExists(achievementDir); // Ensure the directory exists
+    BuildAchievementCache();
+    InitializeAchievementState();
+    g_lastAchievementsFileExists = std::filesystem::exists(achievementFileName);
+
+    const uint32_t autoCheckIntervalMs = 2000; // Auto-check every 2 seconds
+    uint32_t lastAutoCheck = 0;
 
     while (true) {
         if (IsKeyDown(VK_F5)) {
-            LogToFile("KEYPRESS DETECTED.");
-            DisplayObjective("Checking Achievements...");
+            LogVerbose("KEYPRESS DETECTED.");
+            DisplayObjectiveUI("Checking Achievements...");
             MonitorAchievements();
+        }
+
+        uint32_t now = static_cast<uint32_t>(GetTickCount());
+        if (now - lastAutoCheck >= autoCheckIntervalMs) {
+            bool fileExists = std::filesystem::exists(achievementFileName);
+            if (g_lastAchievementsFileExists && !fileExists) {
+                LogToFile("Achievements file missing; rebuilding pending list.");
+                InitializeAchievementState();
+            }
+            g_lastAchievementsFileExists = fileExists;
+
+            MonitorAchievements();
+            lastAutoCheck = now;
         }
         scriptWait(50); // Reduce wait time for better responsiveness
     }

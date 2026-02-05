@@ -6,6 +6,6 @@
 
 #pragma once
 
-#include "common.hpp"	
+#include "..\\inc\\main.h"
 
 void ScriptMain();

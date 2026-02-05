@@ -361,3 +361,12 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
+c_cpp_properties.json
+.vscode/c_cpp_properties.json
+build/AutoAchievements.asi
+inc/enums.h
+inc/main.h
+inc/nativeCaller.h
+inc/natives.h
+inc/types.h
+lib/ScriptHookRDR2.lib
